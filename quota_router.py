@@ -2,6 +2,7 @@
 """Local, free-engine quota router. Uses only the Python standard library."""
 
 import argparse
+import copy
 import os
 import html
 import json
@@ -18,6 +19,9 @@ QUEUE_ROOT = Path(os.environ.get("QUOTA_ROUTER_QUEUE_ROOT", "queue")).expanduser
 STATE_FILE = ROOT / "engines.json"
 LOG_FILE = ROOT / "routing.log"
 TASK_TYPES = ("build", "research", "simple")
+ANTIGRAVITY_CLOUD_ENGINE = "antigravity-cloud"
+DEFAULT_MIN_USABLE_PERCENT = 10
+QUOTA_WINDOW_NAMES = ("weekly", "five_hour")
 ENGINE_SEEDS = (
     {
         "name": "copilot",
@@ -85,6 +89,30 @@ ENGINE_SEEDS = (
         "last_health_timestamp": None,
         "last_run_result": None,
     },
+    {
+        "name": ANTIGRAVITY_CLOUD_ENGINE,
+        "suitable_task_types": ["build", "research"],
+        "quota_state": "free",
+        "quota_windows": {
+            "weekly": {
+                "percent_remaining": 100,
+                "refresh_in_hours": 168,
+            },
+            "five_hour": {
+                "percent_remaining": 100,
+                "refresh_in_hours": 5,
+            },
+        },
+        "min_usable_percent": DEFAULT_MIN_USABLE_PERCENT,
+        "used_today": None,
+        "remaining_today": None,
+        "known_reset_time": None,
+        "working_dir": str(QUEUE_ROOT / "work" / ANTIGRAVITY_CLOUD_ENGINE),
+        "runner_path": None,
+        "last_health_result": None,
+        "last_health_timestamp": None,
+        "last_run_result": None,
+    },
 )
 
 
@@ -95,7 +123,7 @@ def timestamp():
 def seed_state():
     return {
         "schema_version": 1,
-        "engines": [dict(engine) for engine in ENGINE_SEEDS],
+        "engines": [copy.deepcopy(engine) for engine in ENGINE_SEEDS],
         "last_verification": None,
         "verification_history": [],
         "active_tasks": [],
@@ -139,10 +167,73 @@ def engine_map(state):
 
 def _engine_matches(text, engine_name):
     lowered = text.lower()
-    aliases = {"fcc": ("fcc", "nvidia"), "agy": ("agy", "antigravity")}
+    if engine_name == "agy":
+        stripped = re.sub(r"(?<![a-z0-9])antigravity[-_]cloud(?![a-z0-9])", "", lowered)
+        terms = ("agy", "antigravity")
+        return any(re.search(r"(?<![a-z0-9])" + re.escape(term) + r"(?![a-z0-9])", stripped)
+                   for term in terms)
+    aliases = {
+        "fcc": ("fcc", "nvidia"),
+        ANTIGRAVITY_CLOUD_ENGINE: (ANTIGRAVITY_CLOUD_ENGINE, "antigravity_cloud"),
+    }
     terms = aliases.get(engine_name, (engine_name,))
     return any(re.search(r"(?<![a-z0-9])" + re.escape(term) + r"(?![a-z0-9])", lowered)
                for term in terms)
+
+
+def _is_non_negative_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0
+
+
+def _engine_threshold(engine):
+    threshold = engine.get("min_usable_percent", DEFAULT_MIN_USABLE_PERCENT)
+    if _is_non_negative_number(threshold):
+        return threshold
+    return DEFAULT_MIN_USABLE_PERCENT
+
+
+def _quota_windows_usable(engine):
+    windows = engine.get("quota_windows")
+    if windows is None:
+        return True
+    if not isinstance(windows, dict):
+        return False
+    threshold = _engine_threshold(engine)
+    for window_name in QUOTA_WINDOW_NAMES:
+        window = windows.get(window_name)
+        if not isinstance(window, dict):
+            return False
+        remaining = window.get("percent_remaining")
+        if not _is_non_negative_number(remaining) or remaining < threshold:
+            return False
+    return True
+
+
+def _engine_has_quota(engine):
+    if engine.get("quota_state", "unknown") != "free":
+        return False
+    return _quota_windows_usable(engine)
+
+
+def _format_window_value(window):
+    if not isinstance(window, dict):
+        return "unknown (refresh unknown)"
+    remaining = window.get("percent_remaining")
+    refresh = window.get("refresh_in_hours")
+    pct_text = "{}%".format(remaining) if _is_non_negative_number(remaining) else "unknown"
+    refresh_text = "{}h".format(refresh) if _is_non_negative_number(refresh) else "unknown"
+    return "{} (refresh in {})".format(pct_text, refresh_text)
+
+
+def _format_quota_windows(engine):
+    windows = engine.get("quota_windows")
+    if not isinstance(windows, dict):
+        return ""
+    return "weekly={}, five_hour={}, min_threshold={}%".format(
+        _format_window_value(windows.get("weekly")),
+        _format_window_value(windows.get("five_hour")),
+        _engine_threshold(engine),
+    )
 
 
 def find_runner(engine_name, queue_root=QUEUE_ROOT):
@@ -248,16 +339,23 @@ def health_check(state, queue_root=QUEUE_ROOT, log_path=LOG_FILE, state_path=STA
             check_error = type(exc).__name__
         checked_at = timestamp()
         engine["runner_path"] = runner
-        engine["last_health_result"] = {
+        health_record = {
             "result": result,
             "runner_present": bool(runner),
             "evidence": evidence,
             "error": check_error,
         }
+        windows_text = _format_quota_windows(engine)
+        if windows_text:
+            health_record["quota_windows"] = copy.deepcopy(engine["quota_windows"])
+            health_record["windows_usable"] = _quota_windows_usable(engine)
+        engine["last_health_result"] = health_record
         engine["last_health_timestamp"] = checked_at
         line = "{}: result={}, runner={}, recent_done={}, recent_failed={}".format(
             engine["name"], result, runner or "none", evidence["done"], evidence["failed"]
         )
+        if windows_text:
+            line += ", " + windows_text
         append_log("HEALTH " + line, log_path)
         results.append(line)
     save_state(state, state_path)
@@ -275,12 +373,19 @@ def _eligible_engines(state, task_type, queue_root):
     for engine in state["engines"]:
         if task_type not in engine.get("suitable_task_types", []):
             continue
-        quota = engine.get("quota_state", "unknown")
-        if quota != "free":
+        if not _engine_has_quota(engine):
             continue
         if not _has_runner(engine, queue_root):
             continue
         selected.append(engine)
+    if task_type == "build":
+        preferred = [e for e in selected if e["name"] == ANTIGRAVITY_CLOUD_ENGINE]
+        others = [e for e in selected if e["name"] != ANTIGRAVITY_CLOUD_ENGINE]
+        return preferred + others
+    if task_type == "research":
+        others = [e for e in selected if e["name"] != ANTIGRAVITY_CLOUD_ENGINE]
+        cloud = [e for e in selected if e["name"] == ANTIGRAVITY_CLOUD_ENGINE]
+        return others + cloud
     return selected
 
 
@@ -288,16 +393,34 @@ def _recheck_time(state):
     now = datetime.now().astimezone()
     resets = []
     for engine in state["engines"]:
-        if engine.get("quota_state") != "zero" or not engine.get("known_reset_time"):
-            continue
-        try:
-            reset = datetime.fromisoformat(engine["known_reset_time"])
-            if reset.tzinfo is None:
-                reset = reset.replace(tzinfo=now.tzinfo)
-            if reset > now:
-                resets.append(reset)
-        except ValueError:
-            continue
+        if engine.get("quota_state") == "zero" and engine.get("known_reset_time"):
+            try:
+                reset = datetime.fromisoformat(engine["known_reset_time"])
+                if reset.tzinfo is None:
+                    reset = reset.replace(tzinfo=now.tzinfo)
+                if reset > now:
+                    resets.append(reset)
+            except ValueError:
+                continue
+        elif engine.get("quota_state") == "free" and not _quota_windows_usable(engine):
+            windows = engine.get("quota_windows")
+            if isinstance(windows, dict):
+                threshold = _engine_threshold(engine)
+                blocked_refreshes = []
+                for window_name in QUOTA_WINDOW_NAMES:
+                    window = windows.get(window_name)
+                    if not isinstance(window, dict):
+                        continue
+                    remaining = window.get("percent_remaining")
+                    refresh = window.get("refresh_in_hours")
+                    if (
+                        (not _is_non_negative_number(remaining) or remaining < threshold)
+                        and _is_non_negative_number(refresh)
+                        and refresh > 0
+                    ):
+                        blocked_refreshes.append(refresh)
+                if blocked_refreshes:
+                    resets.append(now + timedelta(hours=max(blocked_refreshes)))
     return min(resets).isoformat(timespec="minutes") if resets else (
         now + timedelta(minutes=15)
     ).isoformat(timespec="minutes")
@@ -377,7 +500,12 @@ def route_task(state, spec_path, task_type, expected_artifact, dry_run=False,
     task_path.parent.mkdir(parents=True, exist_ok=True)
     task_path.write_text(task_text, encoding="utf-8")
 
-    reason = failover_reason or "first free suitable engine with a discovered queue runner"
+    if failover_reason:
+        reason = failover_reason
+    elif engine["name"] == ANTIGRAVITY_CLOUD_ENGINE and task_type == "build":
+        reason = "preferred build engine with weekly and five_hour quota above threshold"
+    else:
+        reason = "first free suitable engine with a discovered queue runner"
     append_log(
         "{} task={} type={} engine={} reason={} spec_copy={} task_file={} dry_run={}".format(
             "FAILOVER" if failover_reason else "ROUTE",
@@ -536,14 +664,28 @@ def generate_page(state, output_path=None, queue_root=QUEUE_ROOT, log_path=LOG_F
         remaining_today = _quota_number(engine.get("remaining_today"))
         if remaining_today is None and engine.get("quota_state") == "zero":
             remaining_today = "0"
+        windows_html = ""
+        if isinstance(engine.get("quota_windows"), dict):
+            windows = engine["quota_windows"]
+            windows_html = (
+                "<dt>חלון שבועי</dt><dd>{}</dd>"
+                "<dt>חלון 5 שעות</dt><dd>{}</dd>"
+                "<dt>סף שימוש</dt><dd>{}%</dd>"
+            ).format(
+                html.escape(_format_window_value(windows.get("weekly"))),
+                html.escape(_format_window_value(windows.get("five_hour"))),
+                html.escape(str(_engine_threshold(engine))),
+            )
         engine_cards.append(
             "<article class=\"card\"><h3>{}</h3><dl>"
-            "<dt>מכסה</dt><dd>{}</dd><dt>בשימוש היום</dt><dd>{}</dd>"
+            "<dt>מכסה</dt><dd>{}</dd>{}"
+            "<dt>בשימוש היום</dt><dd>{}</dd>"
             "<dt>נותרו היום</dt><dd>{}</dd><dt>מתאים ל</dt><dd>{}</dd>"
             "<dt>איפוס</dt><dd>{}</dd><dt>בדיקת חיים אחרונה</dt><dd>{} ({})</dd>"
             "<dt>ריצה אחרונה</dt><dd>{}</dd></dl></article>".format(
                 html.escape(engine["name"]),
                 html.escape(engine.get("quota_state", "unknown")),
+                windows_html,
                 html.escape(used_today if used_today is not None
                             else "לא ידוע (לא מתועד)"),
                 html.escape(remaining_today if remaining_today is not None
@@ -693,22 +835,31 @@ def run_demo(state, project_root=ROOT, log_path=LOG_FILE, state_path=STATE_FILE)
     return output_path, report_path
 
 
-def print_status(state):
+def format_status(state):
+    lines = []
     for engine in state["engines"]:
         health = engine.get("last_health_result") or {}
-        print(
-            "{name}: quota={quota}, tasks={tasks}, health={health}, checked={checked}".format(
-                name=engine["name"],
-                quota=engine.get("quota_state", "unknown"),
-                tasks=",".join(engine.get("suitable_task_types", [])),
-                health=health.get("result", "not checked"),
-                checked=engine.get("last_health_timestamp") or "never",
-            )
-        )
+        windows_text = _format_quota_windows(engine)
+        parts = [
+            "quota={}".format(engine.get("quota_state", "unknown")),
+            "tasks={}".format(",".join(engine.get("suitable_task_types", []))),
+        ]
+        if windows_text:
+            parts.append(windows_text)
+        parts.extend([
+            "health={}".format(health.get("result", "not checked")),
+            "checked={}".format(engine.get("last_health_timestamp") or "never"),
+        ])
+        lines.append("{}: {}".format(engine["name"], ", ".join(parts)))
     last = state.get("last_verification")
-    print("last_verification={}".format(
+    lines.append("last_verification={}".format(
         last.get("timestamp", "unknown") if last else "never"
     ))
+    return "\n".join(lines)
+
+
+def print_status(state):
+    print(format_status(state))
 
 
 def main(argv=None):

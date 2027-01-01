@@ -35,7 +35,28 @@ class AgentHandleRequestTests(unittest.TestCase):
         self.assertIn("verification passed", reply)
 
     def test_status(self):
-        self.assertIn("copilot: free", agent.handle_request("status"))
+        reply = agent.handle_request("status")
+        self.assertIn("copilot: free", reply)
+        self.assertIn("antigravity-cloud:", reply)
+        self.assertIn("weekly", reply)
+        self.assertIn("five_hour", reply)
+
+    def test_antigravity_cloud_preferred_for_build_in_agent(self):
+        prompt = "Route a build task: build a dashboard. copilot is free, antigravity-cloud is free."
+        self.assertIn("Routed to: antigravity-cloud", agent.handle_request(prompt, use_router=True))
+        self.assertIn("Routed to: antigravity-cloud", agent.handle_request(prompt, use_router=False))
+
+    def test_antigravity_cloud_research_fallback_in_agent(self):
+        both_free = "Route a research task: compare tools. copilot is free, antigravity-cloud is free."
+        self.assertIn("Routed to: copilot", agent.handle_request(both_free, use_router=True))
+        self.assertIn("Routed to: copilot", agent.handle_request(both_free, use_router=False))
+
+        only_cloud = (
+            "Route a research task: compare tools. copilot zero, fcc zero, "
+            "antigravity-cloud free."
+        )
+        self.assertIn("Routed to: antigravity-cloud", agent.handle_request(only_cloud, use_router=True))
+        self.assertIn("Routed to: antigravity-cloud", agent.handle_request(only_cloud, use_router=False))
 
 
 if __name__ == "__main__":

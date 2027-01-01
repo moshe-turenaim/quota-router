@@ -26,10 +26,14 @@ try:  # Repository / local run: reuse the tested router implementation.
 except Exception:  # Hosted single-file paste: use the embedded equivalent.
     _router = None
 
-ENGINES = ("copilot", "fcc", "agy", "ember", "gemini")
+ENGINES = ("copilot", "fcc", "agy", "ember", "gemini", "antigravity-cloud")
 DEFAULT_STATES = {
     "copilot": "free", "fcc": "free", "agy": "unknown",
     "ember": "unknown", "gemini": "unknown",
+    "antigravity-cloud": "unknown",
+}
+_ENGINE_TASK_TYPES = {
+    "antigravity-cloud": ("build", "research"),
 }
 _STATE_WORDS = {
     "free": "free", "available": "free", "zero": "zero",
@@ -53,7 +57,7 @@ def parse_request(text):
     states = dict(DEFAULT_STATES)
     for name in ENGINES:
         match = re.search(
-            r"\b" + name + r"\b\s*(?:is\s+|[:=]\s*)?(free|available|zero|exhausted|unknown)\b",
+            r"\b" + re.escape(name) + r"\b\s*(?:is\s+|[:=]\s*)?(free|available|zero|exhausted|unknown)\b",
             lowered,
         )
         if match:
@@ -72,7 +76,15 @@ def parse_request(text):
 
 def _status_text(states):
     lines = ["Engine quota state used for this request:"]
-    lines += ["- {}: {}".format(name, states[name]) for name in ENGINES]
+    for name in ENGINES:
+        if name == "antigravity-cloud":
+            lines.append(
+                "- {}: {} (windows: weekly & five_hour, min_threshold=10%)".format(
+                    name, states[name]
+                )
+            )
+        else:
+            lines.append("- {}: {}".format(name, states[name]))
     free = [n for n in ENGINES if states[n] == "free"]
     lines.append("Eligible now: {}".format(", ".join(free) if free else "none"))
     return "\n".join(lines)
@@ -87,9 +99,10 @@ def _run_with_router(task_type, states, falsedone, task_text):
         log, state_path = project / "routing.log", project / "engines.json"
         state = router.seed_state()
         for engine in state["engines"]:
-            engine["quota_state"] = states[engine["name"]]
+            engine_state = states.get(engine["name"], engine.get("quota_state", "unknown"))
+            engine["quota_state"] = engine_state
             engine["working_dir"] = str(root / "work" / engine["name"])
-            if states[engine["name"]] == "free":
+            if engine_state == "free":
                 runner = queue / "run-{}-runner.py".format(engine["name"])
                 runner.parent.mkdir(parents=True, exist_ok=True)
                 runner.write_text("# runner marker\n", encoding="utf-8")
@@ -131,7 +144,15 @@ def _run_with_router(task_type, states, falsedone, task_text):
 
 def _run_embedded(task_type, states, falsedone, task_text):
     """Same rules as quota_router, for the hosted single-file deployment."""
-    free = [n for n in ENGINES if states[n] == "free"]
+    free = [
+        n for n in ENGINES
+        if states[n] == "free"
+        and task_type in _ENGINE_TASK_TYPES.get(n, ("build", "research", "simple"))
+    ]
+    if task_type == "build" and "antigravity-cloud" in free:
+        free = ["antigravity-cloud"] + [n for n in free if n != "antigravity-cloud"]
+    elif task_type == "research" and "antigravity-cloud" in free:
+        free = [n for n in free if n != "antigravity-cloud"] + ["antigravity-cloud"]
     task_id = uuid4().hex[:12]
     if not free:
         recheck = (datetime.now().astimezone() + timedelta(minutes=15)).isoformat(timespec="minutes")
