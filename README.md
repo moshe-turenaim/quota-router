@@ -26,6 +26,8 @@ Try in ASI:One chat:
 ```text
 Route a build task: write a landing page. copilot is zero, fcc is free.
 Route a build task and simulate falsedone: copilot free, fcc free.
+Route a build task: build a tool. antigravity-cloud is free, weekly 94 percent, five_hour 5 percent, copilot is free.
+Route a build task: build a tool. antigravity-cloud is free, weekly 94%, five_hour 50%, copilot is free.
 Route a research task: compare prices. copilot zero, fcc zero, agy zero, ember zero, gemini zero.
 status
 ```
@@ -33,7 +35,7 @@ status
 Run locally instead: `pip install -r requirements.txt && python agent.py`
 (locally it reuses `quota_router.py`; hosted as a single file it uses the
 embedded equivalent of the same rules). Tests need no dependencies:
-`python -m unittest test_quota_router test_agent -v` (16 tests).
+`python -m unittest test_quota_router test_agent -v` (32 tests).
 
 ## Requirements and commands
 
@@ -56,6 +58,35 @@ python -m unittest test_quota_router test_agent -v
 `route` always copies the source spec into the engine's configured `working_dir`; queued task headers include `engine`, `code_only: true`, `decomp: complete`, `research_ref`, and `working_dir`. A normal route writes a task under `<queue>/inbox`. `--dry-run` writes it under this project folder's `dry-run` directory instead. It routes only when the engine is free and a matching queue runner is discoverable. With no eligible engine, it logs a waiting task and recheck time, returning normally.
 
 `verify` succeeds only when the expected artifact exists and has non-empty content. A claimed completion without one is recorded as `falsedone` in state and the routing log; when that task was routed by this CLI, verification automatically queues it on the next eligible engine, or leaves it waiting with a recheck time. `demo` simulates that falsedone on Copilot, failover to fcc, then artifact production and verification entirely in this project folder; it does not submit to the real queue. `page` generates `status.html` from the state, queue-folder counts when readable, and the recent routing log. Engine quota counts are optional `used_today` and `remaining_today` values in `engines.json`; missing values are shown as unknown rather than inferred from task counts. Queue counts cover immediate entries in the inbox/running/done/failed folders, and are unknown when the queue root is unavailable.
+
+## Antigravity Cloud engine (`antigravity-cloud`)
+
+`antigravity-cloud` is a first-class engine in `engines.json` for `build` and `research` tasks. Because Antigravity Cloud enforces two rolling quota windows per model family, its engine entry tracks both windows under `quota_windows` alongside a minimum usable threshold (`min_usable_percent`, default `10`):
+
+- `weekly`: `percent_remaining` (finite number in `0..100`) and `refresh_in_hours` (finite non-negative number)
+- `five_hour`: `percent_remaining` (finite number in `0..100`) and `refresh_in_hours` (finite non-negative number)
+- `min_usable_percent`: minimum percent remaining required in **both** windows (finite number in `0..100`; invalid values fall back to default `10`)
+
+Invalid window percents (outside `0..100`, `NaN`, or `Infinity`) make the window unusable and are displayed as `invalid` rather than as percentages. Invalid refresh hours are likewise displayed as `invalid`.
+
+Routing rules:
+
+- **Build tasks (`--type build`)**: `antigravity-cloud` is preferred first whenever it is `free`, has a discoverable runner, and **both** `weekly.percent_remaining` and `five_hour.percent_remaining` are at or above `min_usable_percent` (default `10%`). If either window drops below threshold, the router falls back to the next eligible engine in the existing order (`copilot`, `fcc`, etc.).
+- **Research tasks (`--type research`)**: existing engine order is preserved unless `antigravity-cloud` is the only eligible engine with quota (with both windows usable).
+- **Agent chat window syntax (`agent.py`)**: chat messages can specify `weekly` and `five_hour` percents using either the word `percent` or `%` (for example `weekly 94 percent, five_hour 5 percent` or `weekly 94%, five_hour 5%`). Both the router path and the embedded hosted path enforce the same both-windows `>= 10%` rule and show the parsed percents in status output; omitting percents keeps the default behavior.
+- **Backward compatibility**: existing `engines.json` files without `antigravity-cloud` or `quota_windows` continue to load and route without modification.
+
+Example `python quota_router.py status` output:
+
+```text
+copilot: quota=free, tasks=build,research,simple, health=not checked, checked=never
+fcc: quota=free, tasks=build,research,simple, health=not checked, checked=never
+agy: quota=unknown, tasks=build,research,simple, health=not checked, checked=never
+ember: quota=unknown, tasks=build,research,simple, health=not checked, checked=never
+gemini: quota=unknown, tasks=build,research,simple, health=not checked, checked=never
+antigravity-cloud: quota=free, tasks=build,research, weekly=100% (refresh in 168h), five_hour=100% (refresh in 5h), min_threshold=10%, health=not checked, checked=never
+last_verification=never
+```
 
 ## Architecture
 
