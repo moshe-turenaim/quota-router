@@ -3,9 +3,10 @@
 
 import argparse
 import copy
-import os
 import html
 import json
+import math
+import os
 import re
 import shutil
 import sys
@@ -181,13 +182,27 @@ def _engine_matches(text, engine_name):
                for term in terms)
 
 
-def _is_non_negative_number(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0
+def _is_valid_percent(value):
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and 0 <= value <= 100
+    )
+
+
+def _is_valid_refresh_hours(value):
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value >= 0
+    )
 
 
 def _engine_threshold(engine):
     threshold = engine.get("min_usable_percent", DEFAULT_MIN_USABLE_PERCENT)
-    if _is_non_negative_number(threshold):
+    if _is_valid_percent(threshold):
         return threshold
     return DEFAULT_MIN_USABLE_PERCENT
 
@@ -204,7 +219,7 @@ def _quota_windows_usable(engine):
         if not isinstance(window, dict):
             return False
         remaining = window.get("percent_remaining")
-        if not _is_non_negative_number(remaining) or remaining < threshold:
+        if not _is_valid_percent(remaining) or remaining < threshold:
             return False
     return True
 
@@ -220,8 +235,18 @@ def _format_window_value(window):
         return "unknown (refresh unknown)"
     remaining = window.get("percent_remaining")
     refresh = window.get("refresh_in_hours")
-    pct_text = "{}%".format(remaining) if _is_non_negative_number(remaining) else "unknown"
-    refresh_text = "{}h".format(refresh) if _is_non_negative_number(refresh) else "unknown"
+    if _is_valid_percent(remaining):
+        pct_text = "{}%".format(remaining)
+    elif remaining is None:
+        pct_text = "unknown"
+    else:
+        pct_text = "invalid"
+    if _is_valid_refresh_hours(refresh):
+        refresh_text = "{}h".format(refresh)
+    elif refresh is None:
+        refresh_text = "unknown"
+    else:
+        refresh_text = "invalid"
     return "{} (refresh in {})".format(pct_text, refresh_text)
 
 
@@ -414,13 +439,16 @@ def _recheck_time(state):
                     remaining = window.get("percent_remaining")
                     refresh = window.get("refresh_in_hours")
                     if (
-                        (not _is_non_negative_number(remaining) or remaining < threshold)
-                        and _is_non_negative_number(refresh)
+                        (not _is_valid_percent(remaining) or remaining < threshold)
+                        and _is_valid_refresh_hours(refresh)
                         and refresh > 0
                     ):
                         blocked_refreshes.append(refresh)
                 if blocked_refreshes:
-                    resets.append(now + timedelta(hours=max(blocked_refreshes)))
+                    try:
+                        resets.append(now + timedelta(hours=max(blocked_refreshes)))
+                    except OverflowError:
+                        pass
     return min(resets).isoformat(timespec="minutes") if resets else (
         now + timedelta(minutes=15)
     ).isoformat(timespec="minutes")

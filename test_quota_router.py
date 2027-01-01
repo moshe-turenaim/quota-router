@@ -426,6 +426,110 @@ class QuotaRouterTests(unittest.TestCase):
         self.assertIn("72% (refresh in 110h)", page)
         self.assertIn("35% (refresh in 3h)", page)
 
+    def test_research_only_option_waits_when_antigravity_cloud_window_blocked(self):
+        engines, spec = self._prepare_build_engines()
+        for name, engine in engines.items():
+            if name != "antigravity-cloud":
+                engine["quota_state"] = "zero"
+        cloud = engines["antigravity-cloud"]
+
+        cloud["quota_windows"]["weekly"] = {"percent_remaining": 5, "refresh_in_hours": 48}
+        cloud["quota_windows"]["five_hour"] = {"percent_remaining": 80, "refresh_in_hours": 3}
+        weekly_blocked = router.route_task(
+            self.state, spec, "research", self.root / "findings-weekly.md",
+            dry_run=True, queue_root=self.queue, project_root=self.project,
+            log_path=self.log, state_path=self.state_path,
+        )
+        self.assertEqual(weekly_blocked["status"], "waiting")
+
+        cloud["quota_windows"]["weekly"] = {"percent_remaining": 80, "refresh_in_hours": 48}
+        cloud["quota_windows"]["five_hour"] = {"percent_remaining": 5, "refresh_in_hours": 2}
+        five_hour_blocked = router.route_task(
+            self.state, spec, "research", self.root / "findings-5h.md",
+            dry_run=True, queue_root=self.queue, project_root=self.project,
+            log_path=self.log, state_path=self.state_path,
+        )
+        self.assertEqual(five_hour_blocked["status"], "waiting")
+
+    def test_invalid_window_percents_and_refresh_hours_are_rejected_and_not_formatted_as_valid(self):
+        engines, spec = self._prepare_build_engines()
+        cloud = engines["antigravity-cloud"]
+
+        for bad_pct in (101, 150, -5, float("inf"), float("-inf"), float("nan")):
+            for window_name, other_name in (("weekly", "five_hour"), ("five_hour", "weekly")):
+                cloud["quota_windows"][window_name] = {
+                    "percent_remaining": bad_pct,
+                    "refresh_in_hours": 4,
+                }
+                cloud["quota_windows"][other_name] = {
+                    "percent_remaining": 80,
+                    "refresh_in_hours": 4,
+                }
+                result = router.route_task(
+                    self.state, spec, "build", self.root / "artifact.txt",
+                    dry_run=True, queue_root=self.queue, project_root=self.project,
+                    log_path=self.log, state_path=self.state_path,
+                )
+                self.assertEqual(result["engine"], "copilot")
+                self.assertNotIn("antigravity-cloud", result["candidates"])
+
+                status = router.format_status(self.state)
+                cloud_line = next(
+                    line for line in status.splitlines()
+                    if line.startswith("antigravity-cloud:")
+                )
+                self.assertIn("{}=invalid (refresh in 4h)".format(window_name), cloud_line)
+                self.assertNotIn("{}%".format(bad_pct), cloud_line)
+
+        for bad_refresh in (-1, float("inf"), float("-inf"), float("nan")):
+            cloud["quota_windows"]["weekly"] = {
+                "percent_remaining": 5,
+                "refresh_in_hours": bad_refresh,
+            }
+            cloud["quota_windows"]["five_hour"] = {
+                "percent_remaining": 80,
+                "refresh_in_hours": 2,
+            }
+            status = router.format_status(self.state)
+            cloud_line = next(
+                line for line in status.splitlines()
+                if line.startswith("antigravity-cloud:")
+            )
+            self.assertIn("weekly=5% (refresh in invalid)", cloud_line)
+            self.assertNotIn("{}h".format(bad_refresh), cloud_line)
+            # Recheck time calculation must stay safe on non-finite/negative refresh hours.
+            self.assertTrue(router._recheck_time(self.state))
+
+    def test_invalid_threshold_falls_back_to_default_ten(self):
+        engines, spec = self._prepare_build_engines()
+        cloud = engines["antigravity-cloud"]
+
+        for bad_threshold in (101, 150, -10, float("inf"), float("-inf"), float("nan"), "10", True):
+            cloud["min_usable_percent"] = bad_threshold
+            cloud["quota_windows"]["weekly"] = {"percent_remaining": 10, "refresh_in_hours": 100}
+            cloud["quota_windows"]["five_hour"] = {"percent_remaining": 10, "refresh_in_hours": 2}
+            at_default = router.route_task(
+                self.state, spec, "build", self.root / "at-default.txt",
+                dry_run=True, queue_root=self.queue, project_root=self.project,
+                log_path=self.log, state_path=self.state_path,
+            )
+            self.assertEqual(at_default["engine"], "antigravity-cloud")
+
+            cloud["quota_windows"]["weekly"]["percent_remaining"] = 9
+            below_default = router.route_task(
+                self.state, spec, "build", self.root / "below-default.txt",
+                dry_run=True, queue_root=self.queue, project_root=self.project,
+                log_path=self.log, state_path=self.state_path,
+            )
+            self.assertEqual(below_default["engine"], "copilot")
+
+            status = router.format_status(self.state)
+            cloud_line = next(
+                line for line in status.splitlines()
+                if line.startswith("antigravity-cloud:")
+            )
+            self.assertIn("min_threshold=10%", cloud_line)
+
 
 if __name__ == "__main__":
     unittest.main()

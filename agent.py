@@ -15,6 +15,7 @@ Try in ASI:One chat:
   status
 """
 
+import math
 import re
 import tempfile
 from datetime import datetime, timedelta
@@ -35,6 +36,11 @@ DEFAULT_STATES = {
 _ENGINE_TASK_TYPES = {
     "antigravity-cloud": ("build", "research"),
 }
+ANTIGRAVITY_CLOUD_MIN_PERCENT = 10
+_WINDOW_PATTERNS = (
+    ("weekly", r"\bweekly\b"),
+    ("five_hour", r"\b(?:five[_ -]hour|5[_ -]hour)\b"),
+)
 _STATE_WORDS = {
     "free": "free", "available": "free", "zero": "zero",
     "exhausted": "zero", "out": "zero", "unknown": "unknown",
@@ -46,9 +52,54 @@ HELP = (
     "Try:\n"
     "- Route a build task: write a landing page. copilot is zero, fcc is free.\n"
     "- Route a build task and simulate falsedone: copilot free, fcc free.\n"
+    "- Route a build task: build a tool. antigravity-cloud is free, weekly 94%, five_hour 5%, copilot free.\n"
     "- Route a research task: compare prices. copilot zero, fcc zero.\n"
     "- status"
 )
+
+
+def _is_valid_percent(value):
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and 0 <= value <= 100
+    )
+
+
+def parse_window_percents(text):
+    """Extract antigravity-cloud weekly and five_hour percents when mentioned."""
+    lowered = (text or "").lower()
+    percents = {}
+    for key, name_pattern in _WINDOW_PATTERNS:
+        match = re.search(
+            name_pattern
+            + r"\s*(?:is\s+|[:=]\s*)?([+-]?\d+(?:\.\d+)?)"
+            + r"(?:\s*(?:%|percent\b)|(?!\s*(?:h|hr|hrs|hour|hours|d|day|days|min|mins|minute|minutes)\b)\b)",
+            lowered,
+        )
+        if match:
+            raw = float(match.group(1))
+            percents[key] = int(raw) if raw.is_integer() else raw
+    return percents
+
+
+def _cloud_windows_usable(window_percents):
+    if not window_percents:
+        return True
+    for key in ("weekly", "five_hour"):
+        if key not in window_percents:
+            continue
+        val = window_percents[key]
+        if not _is_valid_percent(val) or val < ANTIGRAVITY_CLOUD_MIN_PERCENT:
+            return False
+    return True
+
+
+def _format_agent_percent(value):
+    if _is_valid_percent(value):
+        return "{}%".format(value)
+    return "invalid"
 
 
 def parse_request(text):
@@ -74,25 +125,40 @@ def parse_request(text):
     return task_type, states, falsedone
 
 
-def _status_text(states):
+def _status_text(states, window_percents=None):
+    window_percents = window_percents or {}
     lines = ["Engine quota state used for this request:"]
     for name in ENGINES:
         if name == "antigravity-cloud":
+            if window_percents:
+                parts = []
+                for key in ("weekly", "five_hour"):
+                    if key in window_percents:
+                        parts.append("{}={}".format(key, _format_agent_percent(window_percents[key])))
+                    else:
+                        parts.append("{}=default".format(key))
+                win_summary = ", ".join(parts)
+            else:
+                win_summary = "weekly & five_hour"
             lines.append(
-                "- {}: {} (windows: weekly & five_hour, min_threshold=10%)".format(
-                    name, states[name]
-                )
+                "- {}: {} (windows: {}, min_threshold={}%)"
+                .format(name, states[name], win_summary, ANTIGRAVITY_CLOUD_MIN_PERCENT)
             )
         else:
             lines.append("- {}: {}".format(name, states[name]))
-    free = [n for n in ENGINES if states[n] == "free"]
+    free = [
+        n for n in ENGINES
+        if states[n] == "free"
+        and (n != "antigravity-cloud" or _cloud_windows_usable(window_percents))
+    ]
     lines.append("Eligible now: {}".format(", ".join(free) if free else "none"))
     return "\n".join(lines)
 
 
-def _run_with_router(task_type, states, falsedone, task_text):
+def _run_with_router(task_type, states, falsedone, task_text, window_percents=None):
     """Execute the real quota_router tools inside a throwaway sandbox."""
     router = _router
+    window_percents = window_percents or {}
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         queue, project = root / "queue", root / "project"
@@ -102,6 +168,10 @@ def _run_with_router(task_type, states, falsedone, task_text):
             engine_state = states.get(engine["name"], engine.get("quota_state", "unknown"))
             engine["quota_state"] = engine_state
             engine["working_dir"] = str(root / "work" / engine["name"])
+            if engine["name"] == "antigravity-cloud" and window_percents:
+                for win_name, pct in window_percents.items():
+                    if win_name in engine.get("quota_windows", {}):
+                        engine["quota_windows"][win_name]["percent_remaining"] = pct
             if engine_state == "free":
                 runner = queue / "run-{}-runner.py".format(engine["name"])
                 runner.parent.mkdir(parents=True, exist_ok=True)
@@ -142,12 +212,13 @@ def _run_with_router(task_type, states, falsedone, task_text):
         return result, verification, {"engine": producer, "passed": passed}, artifact
 
 
-def _run_embedded(task_type, states, falsedone, task_text):
+def _run_embedded(task_type, states, falsedone, task_text, window_percents=None):
     """Same rules as quota_router, for the hosted single-file deployment."""
     free = [
         n for n in ENGINES
         if states[n] == "free"
         and task_type in _ENGINE_TASK_TYPES.get(n, ("build", "research", "simple"))
+        and (n != "antigravity-cloud" or _cloud_windows_usable(window_percents))
     ]
     if task_type == "build" and "antigravity-cloud" in free:
         free = ["antigravity-cloud"] + [n for n in free if n != "antigravity-cloud"]
@@ -185,19 +256,20 @@ def handle_request(text, use_router=True):
     if not cleaned or cleaned.lower() in ("help", "hi", "hello", "start"):
         return HELP
     task_type, states, falsedone = parse_request(cleaned)
+    window_percents = parse_window_percents(cleaned)
     if cleaned.lower().startswith("status"):
-        return _status_text(states) + "\n\n" + HELP
+        return _status_text(states, window_percents) + "\n\n" + HELP
 
     if use_router and _router is not None:
         result, verification, outcome, _artifact = _run_with_router(
-            task_type, states, falsedone, cleaned)
+            task_type, states, falsedone, cleaned, window_percents=window_percents)
     else:
         result, verification, outcome, _artifact = _run_embedded(
-            task_type, states, falsedone, cleaned)
+            task_type, states, falsedone, cleaned, window_percents=window_percents)
 
     lines = [
         "Quota Router executed your {} task (id {}).".format(task_type, result["task_id"]),
-        _status_text(states),
+        _status_text(states, window_percents),
     ]
     if result["status"] == "waiting":
         lines.append(

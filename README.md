@@ -26,6 +26,8 @@ Try in ASI:One chat:
 ```text
 Route a build task: write a landing page. copilot is zero, fcc is free.
 Route a build task and simulate falsedone: copilot free, fcc free.
+Route a build task: build a tool. antigravity-cloud is free, weekly 94 percent, five_hour 5 percent, copilot is free.
+Route a build task: build a tool. antigravity-cloud is free, weekly 94%, five_hour 50%, copilot is free.
 Route a research task: compare prices. copilot zero, fcc zero, agy zero, ember zero, gemini zero.
 status
 ```
@@ -33,7 +35,7 @@ status
 Run locally instead: `pip install -r requirements.txt && python agent.py`
 (locally it reuses `quota_router.py`; hosted as a single file it uses the
 embedded equivalent of the same rules). Tests need no dependencies:
-`python -m unittest test_quota_router test_agent -v` (24 tests).
+`python -m unittest test_quota_router test_agent -v` (32 tests).
 
 ## Requirements and commands
 
@@ -61,14 +63,17 @@ python -m unittest test_quota_router test_agent -v
 
 `antigravity-cloud` is a first-class engine in `engines.json` for `build` and `research` tasks. Because Antigravity Cloud enforces two rolling quota windows per model family, its engine entry tracks both windows under `quota_windows` alongside a minimum usable threshold (`min_usable_percent`, default `10`):
 
-- `weekly`: `percent_remaining` and `refresh_in_hours`
-- `five_hour`: `percent_remaining` and `refresh_in_hours`
-- `min_usable_percent`: minimum percent remaining required in **both** windows (default `10`)
+- `weekly`: `percent_remaining` (finite number in `0..100`) and `refresh_in_hours` (finite non-negative number)
+- `five_hour`: `percent_remaining` (finite number in `0..100`) and `refresh_in_hours` (finite non-negative number)
+- `min_usable_percent`: minimum percent remaining required in **both** windows (finite number in `0..100`; invalid values fall back to default `10`)
+
+Invalid window percents (outside `0..100`, `NaN`, or `Infinity`) make the window unusable and are displayed as `invalid` rather than as percentages. Invalid refresh hours are likewise displayed as `invalid`.
 
 Routing rules:
 
 - **Build tasks (`--type build`)**: `antigravity-cloud` is preferred first whenever it is `free`, has a discoverable runner, and **both** `weekly.percent_remaining` and `five_hour.percent_remaining` are at or above `min_usable_percent` (default `10%`). If either window drops below threshold, the router falls back to the next eligible engine in the existing order (`copilot`, `fcc`, etc.).
-- **Research tasks (`--type research`)**: existing engine order is preserved unless `antigravity-cloud` is the only eligible engine with quota.
+- **Research tasks (`--type research`)**: existing engine order is preserved unless `antigravity-cloud` is the only eligible engine with quota (with both windows usable).
+- **Agent chat window syntax (`agent.py`)**: chat messages can specify `weekly` and `five_hour` percents using either the word `percent` or `%` (for example `weekly 94 percent, five_hour 5 percent` or `weekly 94%, five_hour 5%`). Both the router path and the embedded hosted path enforce the same both-windows `>= 10%` rule and show the parsed percents in status output; omitting percents keeps the default behavior.
 - **Backward compatibility**: existing `engines.json` files without `antigravity-cloud` or `quota_windows` continue to load and route without modification.
 
 Example `python quota_router.py status` output:
