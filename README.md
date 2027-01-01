@@ -35,7 +35,7 @@ status
 Run locally instead: `pip install -r requirements.txt && python agent.py`
 (locally it reuses `quota_router.py`; hosted as a single file it uses the
 embedded equivalent of the same rules). Tests need no dependencies:
-`python -m unittest test_quota_router test_agent -v` (32 tests).
+`python -m unittest test_quota_router test_agent test_quota_probes -v` (48 tests).
 
 ## Requirements and commands
 
@@ -45,15 +45,17 @@ Python 3 is required; there are no pip dependencies. From this folder:
 python quota_router.py init
 python quota_router.py health
 python quota_router.py status
+python quota_router.py probe
+python quota_router.py probe --out .\quota-board.json
 python quota_router.py route --type build --spec .\my-spec.md --out .\artifact.txt
 python quota_router.py route --type research --spec .\research.md --out .\findings.md --dry-run
 python quota_router.py verify --out .\artifact.txt --engine copilot
 python quota_router.py demo
 python quota_router.py page
-python -m unittest test_quota_router test_agent -v
+python -m unittest test_quota_router test_agent test_quota_probes -v
 ```
 
-`init` creates `engines.json` with the supplied seed. `health` is read-only by default: it finds engine-specific runner scripts under the queue folder (`QUOTA_ROUTER_QUEUE_ROOT`, default `./queue`) by filename and checks for recent, engine-tagged evidence in its done/failed folders. It records result and timestamp both in `engines.json` and `routing.log`. A runner is never executed by health. `--probe` is intentionally not implemented, to avoid unexpectedly putting work in the live queue.
+`init` creates `engines.json` with the supplied seed. `health` is read-only by default: it finds engine-specific runner scripts under the queue folder (`QUOTA_ROUTER_QUEUE_ROOT`, default `./queue`) by filename and checks for recent, engine-tagged evidence in its done/failed folders. It records result and timestamp both in `engines.json` and `routing.log`. A runner is never executed by health. `health --probe` is intentionally not implemented, to avoid unexpectedly putting work in the live queue. Use the separate read-only `probe` command below to query live provider quotas.
 
 `route` always copies the source spec into the engine's configured `working_dir`; queued task headers include `engine`, `code_only: true`, `decomp: complete`, `research_ref`, and `working_dir`. A normal route writes a task under `<queue>/inbox`. `--dry-run` writes it under this project folder's `dry-run` directory instead. It routes only when the engine is free and a matching queue runner is discoverable. With no eligible engine, it logs a waiting task and recheck time, returning normally.
 
@@ -88,9 +90,90 @@ antigravity-cloud: quota=free, tasks=build,research, weekly=100% (refresh in 168
 last_verification=never
 ```
 
+## Live quota probes (`probe`)
+
+`quota_probes.py` provides read-only live quota adapters for every free engine configured in `quota_router.py`. Run it through the main CLI or standalone:
+
+```bash
+python quota_router.py probe
+python quota_router.py probe --out quota-board.json
+python quota_router.py probe --engine copilot --engine agy --timeout 10
+python quota_probes.py --out quota-board.json
+```
+
+Safety rules enforced by all probe adapters:
+
+- **Read-only only**: probes never submit model prompts, inference calls, or queue tasks, never make paid API calls, and never create or mutate `engines.json` or `routing.log`.
+- **Never invent numbers**: when a provider has no real read-only quota source (or when auth/CLI/network checks fail), the adapter returns `"remaining": "unknown"`, `"status": "unverified"`, and an explicit `"reason"`.
+- **No secrets or PII in output**: environment tokens are never echoed, error messages are redacted before inclusion in `reason`, and account identifiers (`login`, `email`, `id`, tracking IDs) are stripped from provider responses.
+
+### Quota board JSON shape
+
+`probe` prints (and optionally writes via `--out`) a single JSON document ready for a quota board to consume:
+
+```json
+{
+  "schema_version": 1,
+  "checked_at": "2027-01-01T14:00:00+00:00",
+  "providers": [
+    {
+      "tool": "copilot",
+      "remaining": "150/200 premium_interactions (75%)",
+      "reset": "2027-02-01T00:00:00.000Z",
+      "status": "verified",
+      "checked_at": "2027-01-01T14:00:00+00:00",
+      "source": "gh api /copilot_internal/user",
+      "reason": null,
+      "details": {
+        "plan": "individual",
+        "buckets": {
+          "premium_interactions": {
+            "unlimited": false,
+            "remaining": 150,
+            "entitlement": 200,
+            "percent_remaining": 75.0
+          }
+        }
+      }
+    },
+    {
+      "tool": "gemini",
+      "remaining": "unknown",
+      "reset": null,
+      "status": "unverified",
+      "checked_at": "2027-01-01T14:00:00+00:00",
+      "source": "none",
+      "reason": "No real read-only quota source: Gemini API free tier exposes no remaining-quota endpoint and Gemini CLI has no non-interactive read-only quota command (check Google AI Studio or interactive /stats)"
+    }
+  ]
+}
+```
+
+Each entry in `providers` always includes:
+
+- `tool`: configured engine name (`copilot`, `fcc`, `agy`, `ember`, `gemini`, `antigravity-cloud`, or any custom engine in `engines.json`).
+- `remaining`: verified remaining quota summary string, or `"unknown"` when no verified source is available.
+- `reset`: ISO-8601 reset timestamp string when reported by the source, or `null` when unknown.
+- `status`: `"verified"` only when backed by a real read-only source; `"unverified"` otherwise (always `"unverified"` when `remaining` is `"unknown"`).
+- `checked_at`: timezone-aware ISO-8601 timestamp when the probe ran.
+- `source`: read-only command or `GET` URL queried, or `"none"`.
+- `reason`: `null` when verified, or an explanation when `"unverified"`.
+- `details` *(optional)*: structured numeric breakdown (e.g., per-bucket counts/percentages) with no secrets or personal identifiers.
+
+### Provider probe sources and honest limits
+
+| Provider | Read-only source | Status without local setup / caveats |
+| --- | --- | --- |
+| `copilot` | `gh api /copilot_internal/user` (or `GET https://api.github.com/copilot_internal/user` with `GH_TOKEN`/`GITHUB_TOKEN`) | **Verified** when `gh` or a Copilot-eligible GitHub token can read `/copilot_internal/user` (`quota_snapshots` or `limited_user_quotas`). Note: GitHub has no public documented REST endpoint for personal Copilot quota; `/copilot_internal/user` is GitHub's internal read-only endpoint and returns `unknown`/`unverified` if unauthenticated or denied. |
+| `agy` | `agy usage --json` | **Verified** when Antigravity CLI (`agy`) is installed on `PATH` and signed in with an Antigravity account (not a Gemini API key). Returns `unknown`/`unverified` when `agy` is missing or not signed in. |
+| `fcc` | Optional `GET https://integrate.api.nvidia.com/v1/models` when `NVIDIA_API_KEY` is set (catalog only; never calls inference) | **No real remaining-quota source**: NVIDIA NIM (`build.nvidia.com`) retired credit balances in favor of per-model rate limits and does not expose a dedicated remaining-quota endpoint. Only reports `verified` if `x-ratelimit-remaining-*` headers are returned on `/v1/models`; otherwise returns `unknown`/`unverified`. |
+| `gemini` | None (`source: "none"`) | **No real read-only quota source**: Gemini API free tier has no remaining-quota REST endpoint (`/v1beta/models` returns model metadata only) and Gemini CLI `/stats` is interactive-only without a non-interactive read-only JSON command (`gemini -p` consumes quota). Always returns `unknown`/`unverified`. |
+| `ember` | None (`source: "none"`) | **No real read-only quota source**: no public read-only remaining-quota API or provider endpoint is configured for `ember` in `quota-router`. Always returns `unknown`/`unverified`. |
+| `antigravity-cloud` | None (`source: "none"`) | **No standalone read-only quota API**: Antigravity Cloud remote sessions share the user's Antigravity plan quota (check Antigravity Settings > Usage, or local `agy usage --json` if signed into the same account). Local `engines.json` window values are configuration, not live-verified quota, so this adapter always returns `unknown`/`unverified`. |
+
 ## Architecture
 
-`quota_router.py` is the CLI and contains the JSON state, queue discovery, routing, verification, demo, and HTML rendering helpers. `engines.json` is the local source of truth; `routing.log` is an append-only event trail. `test_quota_router.py` exercises failover selection, falsedone rejection, waiting when no engine is free, copied specs, and logging. The status page is self-contained with mobile-first CSS, collapsible topic tabs, and a persisted system/light/dark theme selector.
+`quota_router.py` is the CLI and contains the JSON state, queue discovery, routing, verification, demo, and HTML rendering helpers. `quota_probes.py` contains the stdlib-only read-only live quota adapters and quota-board JSON formatter. `engines.json` is the local source of truth; `routing.log` is an append-only event trail. `test_quota_router.py`, `test_agent.py`, and `test_quota_probes.py` exercise failover selection, falsedone rejection, waiting when no engine is free, copied specs, logging, ACP chat routing, and live quota probe adapters (verified fake responses, unknown sources, error paths, and secret redaction). The status page is self-contained with mobile-first CSS, collapsible topic tabs, and a persisted system/light/dark theme selector.
 
 The hackathon pitch: **Quota Router keeps local AI-assisted building moving when one free engine runs out of quota. It selects a suitable available free runner, carries the specification into its working folder, and treats a task as complete only after the requested artifact is actually present and non-empty. A local status page makes engine health, quota, routing decisions, and verification visible without paid services or external dependencies.**
 
@@ -99,10 +182,11 @@ The hackathon pitch: **Quota Router keeps local AI-assisted building moving when
 - Queue runner and working-directory names vary by installation. Runner discovery is filename-based; edit `working_dir` in `engines.json` if the installation uses different task workspaces. The seeded work directories are defaults, not claims that those runners/folders were found.
 - `route` writes a task but does not execute runner scripts or monitor the queue asynchronously. Call `verify` after a runner reports completion; a missing artifact automatically fails over a tracked task.
 - Health uses recent engine-tagged evidence; no evidence or no runner is reported honestly and does not consume quota. Health does not prove remote model availability.
+- Live quota probes (`probe`) are strictly read-only and never fabricate quota numbers; providers without a real read-only quota source (`fcc` without rate-limit headers, `gemini`, `ember`, `antigravity-cloud`) are explicitly reported as `unknown` / `unverified`.
 - No live task was submitted by `demo`. The prototype does not interact with visible screens, send messages, alter subscriptions, or publish anything.
 
 ## Python launcher
 
-If `python` is not on PATH but the Python launcher is installed, use the same commands with `py -3`, for example `py -3 quota_router.py health` and `py -3 -m unittest test_quota_router -v`.
+If `python` is not on PATH but the Python launcher is installed, use the same commands with `py -3`, for example `py -3 quota_router.py health`, `py -3 quota_router.py probe`, and `py -3 -m unittest test_quota_router test_agent test_quota_probes -v`.
 
 

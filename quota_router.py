@@ -890,6 +890,51 @@ def print_status(state):
     print(format_status(state))
 
 
+def _configured_provider_names(state=None, state_path=STATE_FILE):
+    """Return configured engine names without creating or mutating engines.json."""
+    if state is not None and isinstance(state.get("engines"), list):
+        return [entry["name"] for entry in state["engines"] if isinstance(entry, dict) and entry.get("name")]
+    path = Path(state_path)
+    if path.is_file():
+        with path.open("r", encoding="utf-8") as handle:
+            loaded = json.load(handle)
+        if not isinstance(loaded.get("engines"), list):
+            raise ValueError("Invalid engines.json: 'engines' must be a list")
+        return [entry["name"] for entry in loaded["engines"] if isinstance(entry, dict) and entry.get("name")]
+    return [engine["name"] for engine in ENGINE_SEEDS]
+
+
+def probe_quotas(
+    state=None,
+    providers=None,
+    state_path=STATE_FILE,
+    output_path=None,
+    timeout=None,
+    **probe_kwargs,
+):
+    """Run read-only live quota probes for configured providers and return board JSON."""
+    import quota_probes
+
+    provider_list = (
+        list(providers)
+        if providers is not None
+        else _configured_provider_names(state=state, state_path=state_path)
+    )
+    resolved_timeout = (
+        quota_probes.DEFAULT_TIMEOUT_SECONDS if timeout is None else timeout
+    )
+    if not _is_valid_refresh_hours(resolved_timeout) or resolved_timeout <= 0:
+        raise ValueError("--timeout must be a positive finite number")
+    report = quota_probes.probe_all(
+        providers=provider_list,
+        timeout=resolved_timeout,
+        **probe_kwargs,
+    )
+    if output_path:
+        quota_probes.write_probe_report(report, output_path)
+    return report
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Route tasks among free local AI engines.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -899,6 +944,26 @@ def main(argv=None):
     health_parser.add_argument(
         "--probe", action="store_true",
         help="Reserved for a future explicit marker-task probe; default health is read-only",
+    )
+    probe_parser = commands.add_parser(
+        "probe",
+        help="Run read-only live quota probes and output quota-board JSON",
+    )
+    probe_parser.add_argument(
+        "--engine",
+        action="append",
+        dest="engines",
+        help="Specific engine to probe (repeatable; defaults to configured engines)",
+    )
+    probe_parser.add_argument(
+        "--out",
+        help="Optional path to write the quota board JSON document",
+    )
+    probe_parser.add_argument(
+        "--timeout",
+        type=float,
+        default=10.0,
+        help="Per-provider timeout in seconds (default: 10)",
     )
     route_parser = commands.add_parser("route", help="Copy a spec and queue a task")
     route_parser.add_argument("--type", required=True, choices=TASK_TYPES)
@@ -917,6 +982,14 @@ def main(argv=None):
         if args.command == "init":
             save_state(seed_state())
             print("Initialized {}".format(STATE_FILE))
+            return 0
+        if args.command == "probe":
+            report = probe_quotas(
+                providers=args.engines,
+                output_path=args.out,
+                timeout=args.timeout,
+            )
+            print(json.dumps(report, indent=2))
             return 0
         state = load_state()
         if args.command == "status":
